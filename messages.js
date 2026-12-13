@@ -9,9 +9,16 @@ function quantity(n, one, few, many) {
 }
 
 const days = n => quantity(n, 'день', 'дня', 'дней');
+const messages = n => quantity(n, 'сообщение', 'сообщения', 'сообщений');
+const reposts = n => quantity(n, 'баян', 'баяна', 'баянов');
 
-function escapeHtml(text) {
-  return String(text || 'Anonymous').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function mention({ userId, username }) {
+  // Historical labels can be either bare handles or first names. Only the ID
+  // identifies the account reliably, including when a handle has changed.
+  const name = (String(username ?? '').trim() || 'Участник')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  if (!Number.isSafeInteger(userId) || userId <= 0) return name;
+  return `<a href="tg://user?id=${userId}">${name}</a>`;
 }
 
 function formatAwards(users) {
@@ -20,14 +27,14 @@ function formatAwards(users) {
     const best = users.reduce((max, user) => Math.max(max, score(user)), 0);
     if (best < minimum) return;
     const winners = users.filter(user => score(user) === best);
-    const names = winners.slice(0, 3).map(user => escapeHtml(user.username)).join(', ');
+    const names = winners.slice(0, 3).map(mention).join(', ');
     const others = winners.length > 3 ? ` и ещё ${winners.length - 3}` : '';
     awards.push(`${title} — ${names}${others} · ${describe(best)}`);
   }
 
   award('📦 Мемный дилер', u => u.photoCount + u.videoCount + u.documentCount,
     n => quantity(n, 'свежий мем', 'свежих мема', 'свежих мемов'));
-  award('🪗 Баянист недели', u => u.duplicatesPosted, n => quantity(n, 'баян', 'баяна', 'баянов'));
+  award('🪗 Баянист недели', u => u.duplicatesPosted, reposts);
   award('🦴 Археолог недели', u => Math.floor((u.oldestRepostMs || 0) / DAY),
     n => `мему ${days(n)}`, 7);
   return awards.length ? ['🏆 <b>Награды недели</b>', ...awards].join('\n') : '';
@@ -39,20 +46,19 @@ function formatStats(users) {
   const offenders = users.filter(u => u.duplicatesPosted > 0)
     .sort((a, b) => b.duplicatesPosted - a.duplicatesPosted).slice(0, 3);
   const sum = key => users.reduce((total, u) => total + u[key], 0);
-  const label = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   return [
-    '📊 <b>Weekly Channel Statistics</b> 📊', '',
-    '<b>Top Contributors:</b>',
-    ...contributors.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.totalMessages, 'message')}`),
-    ...(contributors.length ? [] : ['No posts this week.']),
-    '', '<b>Media Breakdown:</b>',
-    `📷 Photos: ${sum('photoCount')}`,
-    `🎬 Videos: ${sum('videoCount')}`,
-    `📎 Image documents: ${sum('documentCount')}`,
-    `💬 Text Messages: ${sum('textCount')}`,
-    '', '<b>Duplicate Offenders:</b>',
-    ...offenders.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.duplicatesPosted, 'duplicate')}`),
-    ...(offenders.length ? [] : ['No duplicates posted this week! 🎉']),
+    '📊 <b>Статистика чата за неделю</b>', '',
+    '<b>Самые активные участники</b>',
+    ...contributors.map((u, i) => `${i + 1}. ${mention(u)} — ${messages(u.totalMessages)}`),
+    ...(contributors.length ? [] : ['За неделю новых сообщений не было.']),
+    '', '<b>Что отправляли</b>',
+    `📷 Фото — ${sum('photoCount')}`,
+    `🎬 Видео — ${sum('videoCount')}`,
+    `📎 Изображения в виде файлов — ${sum('documentCount')}`,
+    `💬 Текстовые сообщения — ${sum('textCount')}`,
+    '', '<b>Топ баянистов</b>',
+    ...offenders.map((u, i) => `${i + 1}. ${mention(u)} — ${reposts(u.duplicatesPosted)}`),
+    ...(offenders.length ? [] : ['За неделю ни одного баяна! 🎉']),
     ...(awards ? ['', awards] : [])
   ].join('\n');
 }
@@ -92,7 +98,7 @@ function archaeology(age, messageId) {
 function duplicateMessage(chat, original, now, messageId) {
   if (original.chatId !== chat.id) throw new Error('Original belongs to another chat');
   const date = original.timestamp.toISOString().slice(0, 10).split('-').reverse().join('.');
-  const poster = escapeHtml(original.username);
+  const poster = mention(original);
   let text = `${archaeology(now - original.timestamp, messageId)}\n\n📜 В архиве чата — ${poster} · ${date}`;
   const internalId = /^-100(\d+)$/.exec(String(chat.id))?.[1];
   if (chat.type === 'supergroup' && internalId) {

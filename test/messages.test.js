@@ -30,6 +30,40 @@ test('repost jokes change with age and use Russian number forms', () => {
 
 const zero = { photoCount: 0, videoCount: 0, documentCount: 0, duplicatesPosted: 0, totalMessages: 0 };
 
+test('Russian reports mention legacy handles, display names and current handles by ID', () => {
+  const users = [
+    { ...zero, userId: 4567890123, username: 'old_handle', totalMessages: 102, photoCount: 12 },
+    { ...zero, userId: 25, username: 'Артём <&>', totalMessages: 51, duplicatesPosted: 2 },
+    { ...zero, userId: 26, username: '@known_handle', totalMessages: 25, duplicatesPosted: 11 },
+    { ...zero, userId: 27, username: null, totalMessages: 11 }
+  ];
+  const report = formatStats(users);
+  const legacy = '<a href="tg://user?id=4567890123">old_handle</a>';
+  const display = '<a href="tg://user?id=25">Артём &lt;&amp;&gt;</a>';
+  const current = '<a href="tg://user?id=26">@known_handle</a>';
+  assert.ok(report.includes(`1. ${legacy} — 102 сообщения`));
+  assert.ok(report.includes(`2. ${display} — 51 сообщение`));
+  assert.ok(report.includes(`3. ${current} — 25 сообщений`));
+  assert.ok(report.includes('<a href="tg://user?id=27">Участник</a> — 11 сообщений'));
+  assert.ok(report.includes(`1. ${current} — 11 баянов`));
+  assert.ok(report.includes(`2. ${display} — 2 баяна`));
+  assert.ok(formatAwards(users).includes(`Мемный дилер — ${legacy}`));
+  assert.ok(formatAwards(users).includes(`Баянист недели — ${current}`));
+  assert.doesNotMatch(report, /@@|@old_handle|@Артём/);
+});
+
+test('empty reports stay in Russian and malformed IDs never become links', () => {
+  const empty = formatStats([]);
+  assert.match(empty, /Статистика чата за неделю/);
+  assert.match(empty, /За неделю ни одного баяна!/);
+  assert.doesNotMatch(empty.replace(/<\/?b>/g, ''), /[A-Za-z]/);
+  for (const userId of [undefined, 0, -4, 1.1, '12" onclick="bad', Number.MAX_SAFE_INTEGER + 1]) {
+    const report = formatStats([{ ...zero, userId, username: '<Ира>', totalMessages: 3 }]);
+    assert.match(report, /&lt;Ира&gt; — 3 сообщения/);
+    assert.doesNotMatch(report, /<a |onclick/);
+  }
+});
+
 test('only qualifying categories are shown and every tie shares the title', () => {
   assert.equal(formatAwards([]), '');
   const talker = { ...zero, username: 'talker', totalMessages: 99 };

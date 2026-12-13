@@ -174,16 +174,16 @@ integration('manual and scheduled reports stay local for shared senders and mess
   await postWeeklyStats(a.id);
   assert.equal(sent.length, 4);
   for (const { id, text } of sent) {
-    assert.match(text, /Text Messages: 1/);
+    assert.match(text, /Текстовые сообщения — 1/);
     assert.doesNotMatch(text, /too_old/);
     if (id === a.id) {
-      assert.match(text, /&lt;A &amp; Co&gt;/);
-      assert.doesNotMatch(text, /B_only|1 duplicate/);
+      assert.ok(text.includes('<a href="tg://user?id=2">&lt;A &amp; Co&gt;</a>'));
+      assert.doesNotMatch(text, /B_only|id=3"|1 баян/);
     } else {
       assert.equal(id, b.id);
-      assert.match(text, /@B_only/);
-      assert.match(text, /@shared: 1 duplicate\b/);
-      assert.doesNotMatch(text, /&lt;A/);
+      assert.ok(text.includes('<a href="tg://user?id=3">@B_only</a>'));
+      assert.ok(text.includes(`<a href="tg://user?id=${shared.id}">@shared</a> — 1 баян`));
+      assert.doesNotMatch(text, /&lt;A|id=2"/);
     }
   }
 });
@@ -237,8 +237,11 @@ integration('Telegram client serializes a scoped webhook, replies and reports us
   assert.deepEqual(JSON.parse(calls[1].reply_parameters), { message_id: 23 });
   await handlers.message({ chat: b, from: shared, message_id: 23, text: '/stats' });
   assert.equal(calls[2].chat_id, String(b.id));
-  assert.match(calls[2].text, /No posts/);
+  assert.match(calls[2].text, /За неделю новых сообщений не было/);
   assert.doesNotMatch(calls[2].text, /shared/);
+  await handlers.message({ chat: a, from: shared, message_id: 24, text: '/stats' });
+  assert.equal(calls[3].parse_mode, 'HTML');
+  assert.ok(calls[3].text.includes(`<a href="tg://user?id=${shared.id}">@shared</a> — 1 сообщение`));
 });
 
 integration('archaeology joins only local media and freezes the age when reposted', async db => {
@@ -267,13 +270,13 @@ integration('archaeology joins only local media and freezes the age when reposte
   await send(b, 6, '/awards');
   await postWeeklyStats();
   assert.equal(sent.length, 5);
-  assert.doesNotMatch(sent[0].text, /Top Contributors/);
+  assert.doesNotMatch(sent[0].text, /Самые активные участники/);
   for (const { id, text } of sent) {
     if (id === a.id) {
-      assert.match(text, /Археолог недели — aExplorer · мему 427 дней/);
+      assert.ok(text.includes('Археолог недели — <a href="tg://user?id=2">aExplorer</a> · мему 427 дней'));
       assert.doesNotMatch(text, /aPreviousWeek|aOriginal|bExplorer|bOriginal|bMissing/);
     } else {
-      assert.match(text, /Баянист недели — bExplorer, bMissingOriginal/);
+      assert.ok(text.includes('Баянист недели — <a href="tg://user?id=2">bExplorer</a>, <a href="tg://user?id=5">bMissingOriginal</a>'));
       assert.doesNotMatch(text, /Археолог|aExplorer|aOther/);
     }
   }
@@ -292,9 +295,11 @@ integration('rediscovering an old meme earns a single award even after delivery 
   await send(a, 8, media);
   assert.equal(sent.length, 1);
   assert.match(sent[0].text, /427 дней.*Хорошо сохранился/);
-  assert.match(sent[0].text, /First[\s\S]*t.me\/c\/1234567890\/7/);
+  assert.ok(sent[0].text.includes('<a href="tg://user?id=2">First</a>'));
+  assert.match(sent[0].text, /t.me\/c\/1234567890\/7/);
   await send(a, 9, '/awards');
-  assert.match(sent[1].text, /Баянист недели — @shared · 1 баян/);
-  assert.match(sent[1].text, /Археолог недели — @shared · мему 427 дней/);
+  const winner = `<a href="tg://user?id=${shared.id}">@shared</a>`;
+  assert.ok(sent[1].text.includes(`Баянист недели — ${winner} · 1 баян`));
+  assert.ok(sent[1].text.includes(`Археолог недели — ${winner} · мему 427 дней`));
   assert.doesNotMatch(sent[1].text, /Мемный дилер|First/);
 });
