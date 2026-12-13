@@ -29,37 +29,36 @@ function replyToBot(msg, botId) {
   return RUDE_RESPONSE_SENTENCES[Math.floor(Math.random() * RUDE_RESPONSE_SENTENCES.length)];
 }
 
-async function replyToText(bot, msg) {
-  const chatId = msg.chat.id;
+async function replyToText(reply, msg) {
   // Check if message ends with "нет" (with optional punctuation) and respond
   // Handles homoglyphs: е(Cyrillic) = e(Latin), н can be written as h visually
   if (/(?:^|\s)[нn][еeё][тt][?!.,]*$/i.test(msg.text)) {
-    await bot.sendMessage(chatId, 'Пидора ответ', { reply_to_message_id: msg.message_id });
+    await reply('Пидора ответ');
   }
 
   // Check if message contains "сука" and respond
   if (/сука/i.test(msg.text)) {
-    await bot.sendMessage(chatId, 'Внимание, обнаружена сучара', { reply_to_message_id: msg.message_id });
+    await reply('Внимание, обнаружена сучара');
   }
 
   // Check if message ends with "да" (with optional punctuation) and respond
   if (/(?:^|\s)да[?!.,]*$/i.test(msg.text)) {
-    await bot.sendMessage(chatId, 'Пизда', { reply_to_message_id: msg.message_id });
+    await reply('Пизда');
   }
 
   // Check if message contains "300" as a complete number (not part of a longer number) and respond
   if (/(?<!\d)300(?!\d)/.test(msg.text)) {
-    await bot.sendMessage(chatId, 'Отсоси у тракториста', { reply_to_message_id: msg.message_id });
+    await reply('Отсоси у тракториста');
   }
 
   // Check if message contains "точно" (with homoglyph variants) as a complete word and respond
   if (/(?:^|\s)[тt][оo]ч[нnh][оo](?:\s|[?!.,]|$)/i.test(msg.text)) {
-    await bot.sendMessage(chatId, 'соси сочно', { reply_to_message_id: msg.message_id });
+    await reply('соси сочно');
   }
 
   // 1% chance to reply to @brekelov
   if (msg.from.username === 'brekelov' && Math.random() < 0.01) {
-    await bot.sendMessage(chatId, 'люблю тебя, папочка', { reply_to_message_id: msg.message_id });
+    await reply('люблю тебя, папочка');
   }
 }
 

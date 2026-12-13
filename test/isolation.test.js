@@ -2,8 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
+const { Api } = require('node-telegram-bot-api');
 const { MongoClient } = require('mongodb');
-const { createHandlers, createApp, hashMedia } = require('../bot');
+const { createHandlers, createApp, hashMedia, registerWebhook } = require('../bot');
 const { forChat, ensureSchema } = require('../store');
 const { migrate } = require('../migrate');
 
@@ -14,9 +15,9 @@ const shared = { id: 4000001234, username: 'shared' };
 function setup(db) {
   const sent = [];
   const bot = {
-    sendMessage: async (id, text) => sent.push({ id, text }),
-    getChatMember: async (id, user) => ({ status: user === shared.id ? 'administrator' : 'member' }),
-    getChat: async id => ({ id, type: 'supergroup' })
+    sendMessage: async ({ chat_id: id, text }) => sent.push({ id, text }),
+    getChatMember: async ({ user_id: user }) => ({ status: user === shared.id ? 'administrator' : 'member' }),
+    getChat: async ({ chat_id: id }) => ({ id, type: 'supergroup' })
   };
   const handlers = createHandlers({
     db, bot, me: { id: 1, username: 'testbot' }, getHash: async (_, fileId) => fileId
@@ -175,11 +176,11 @@ integration('manual and scheduled reports stay local for shared senders and mess
     assert.doesNotMatch(text, /too_old/);
     if (id === a.id) {
       assert.match(text, /&lt;A &amp; Co&gt;/);
-      assert.doesNotMatch(text, /B_only|1 duplicates/);
+      assert.doesNotMatch(text, /B_only|1 duplicate/);
     } else {
       assert.equal(id, b.id);
       assert.match(text, /@B_only/);
-      assert.match(text, /@shared: 1 duplicates/);
+      assert.match(text, /@shared: 1 duplicate\b/);
       assert.doesNotMatch(text, /&lt;A/);
     }
   }
@@ -210,4 +211,30 @@ integration('reaction diagnostics are restricted to admins and current-chat upda
   assert.equal(sent.length, 0);
   await send(a, 2, '/debug_reactions');
   assert.match(sent[0].text, /group: 1\nMessage 5: 7$/);
+});
+
+integration('Telegram client serializes a scoped webhook, replies and reports using a simulated transport', async db => {
+  await ensureSchema(db);
+  const calls = [];
+  const bot = new Api('test-token', {
+    fetch: async (url, init) => {
+      const form = await new Request(url, init).formData();
+      calls.push({ method: url.split('/').at(-1), ...Object.fromEntries(form) });
+      return Response.json({ ok: true, result: true });
+    }
+  });
+  const secret = await registerWebhook(bot, 'https://example.org/', 'test-token');
+  assert.equal(calls[0].method, 'setWebhook');
+  assert.equal(calls[0].url, 'https://example.org/webhook');
+  assert.equal(calls[0].secret_token, secret);
+  assert.deepEqual(JSON.parse(calls[0].allowed_updates), ['message', 'message_reaction', 'message_reaction_count']);
+  const handlers = createHandlers({ bot, db, me: { id: 1, username: 'testbot' } });
+  await handlers.message({ chat: a, from: shared, message_id: 23, text: '300' });
+  assert.equal(calls[1].method, 'sendMessage');
+  assert.equal(calls[1].chat_id, String(a.id));
+  assert.deepEqual(JSON.parse(calls[1].reply_parameters), { message_id: 23 });
+  await handlers.message({ chat: b, from: shared, message_id: 23, text: '/stats' });
+  assert.equal(calls[2].chat_id, String(b.id));
+  assert.match(calls[2].text, /No posts/);
+  assert.doesNotMatch(calls[2].text, /shared/);
 });

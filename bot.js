@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
-const TelegramBot = require('node-telegram-bot-api');
+const { Api, longPoll } = require('node-telegram-bot-api');
 const { MongoClient } = require('mongodb');
 const cron = require('node-cron');
 const express = require('express');
@@ -9,7 +9,7 @@ const imageHash = promisify(require('image-hash').imageHash);
 const { ensureSchema, forChat, isGroup, isChatId, reportDestinations } = require('./store');
 const { replyToBot, replyToText } = require('./jokes');
 
-const allowedUpdates = JSON.stringify(['message', 'message_reaction', 'message_reaction_count']);
+const allowedUpdates = ['message', 'message_reaction', 'message_reaction_count'];
 const help = [
   'Duplicate Detector Bot',
   '/stats – This group’s last seven days',
@@ -32,10 +32,11 @@ function formatStats(users) {
   const offenders = users.filter(u => u.duplicatesPosted > 0)
     .sort((a, b) => b.duplicatesPosted - a.duplicatesPosted).slice(0, 3);
   const sum = key => users.reduce((total, u) => total + u[key], 0);
+  const label = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   return [
     '📊 <b>Weekly Channel Statistics</b> 📊', '',
     '<b>Top Contributors:</b>',
-    ...contributors.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${u.totalMessages} messages`),
+    ...contributors.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.totalMessages, 'message')}`),
     ...(contributors.length ? [] : ['No posts this week.']),
     '', '<b>Media Breakdown:</b>',
     `📷 Photos: ${sum('photoCount')}`,
@@ -43,7 +44,7 @@ function formatStats(users) {
     `📎 Image documents: ${sum('documentCount')}`,
     `💬 Text Messages: ${sum('textCount')}`,
     '', '<b>Duplicate Offenders:</b>',
-    ...offenders.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${u.duplicatesPosted} duplicates`),
+    ...offenders.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.duplicatesPosted, 'duplicate')}`),
     ...(offenders.length ? [] : ['No duplicates posted this week! 🎉'])
   ].join('\n');
 }
@@ -61,7 +62,9 @@ async function hashMedia(buffer, kind) {
 }
 
 async function downloadHash(bot, fileId, kind) {
-  const url = await bot.getFileLink(fileId);
+  const { file_path } = await bot.getFile({ file_id: fileId });
+  if (!file_path) throw new Error('Telegram file unavailable');
+  const url = `https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${file_path}`;
   const response = await fetch(url, { timeout: 30000, size: 20 * 1024 * 1024 });
   if (!response.ok) throw new Error('Telegram download failed');
   return hashMedia(await response.buffer(), kind);
@@ -80,10 +83,11 @@ function duplicateMessage(chat, original, kind) {
 
 function createHandlers({ bot, db, me, getHash = downloadHash }) {
   const textStreaks = new Map();
+  const sendMessage = (chat_id, text, options) => bot.sendMessage({ chat_id, text, ...options });
 
   async function sendStats(chatId) {
     const users = await forChat(db, chatId).weeklyStats();
-    await bot.sendMessage(chatId, formatStats(users), { parse_mode: 'HTML' });
+    await sendMessage(chatId, formatStats(users), { parse_mode: 'HTML' });
   }
 
   async function postWeeklyStats(configuredGroup) {
@@ -91,7 +95,7 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
     if (isChatId(configuredGroup)) destinations.add(configuredGroup);
     for (const chatId of destinations) {
       try {
-        const chat = await bot.getChat(chatId);
+        const chat = await bot.getChat({ chat_id: chatId });
         if (isGroup(chat) && chat.id === chatId) await sendStats(chatId);
       } catch (error) {
         logError('Weekly report failed', error);
@@ -105,10 +109,10 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
     const chatId = chat.id;
     const command = msg.text?.match(/^\/(\w+)(?:@(\w+))?(?:\s|$)/);
     if (command?.[2] && command[2].toLowerCase() !== me.username.toLowerCase()) return;
-    if (command?.[1] === 'help') return bot.sendMessage(chatId, help);
+    if (command?.[1] === 'help') return sendMessage(chatId, help);
     if (!isGroup(chat)) {
       if (chat.type === 'private' && command) {
-        return bot.sendMessage(chatId, 'Use this command inside the group you want to check.');
+        return sendMessage(chatId, 'Use this command inside the group you want to check.');
       }
       return;
     }
@@ -120,17 +124,17 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
         case 'stats':
           return sendStats(chatId);
         case 'debug_reactions': {
-          const member = await bot.getChatMember(chatId, userId);
+          const member = await bot.getChatMember({ chat_id: chatId, user_id: userId });
           if (!['creator', 'administrator'].includes(member.status)) return;
           const { total, recent } = await store.reactionSummary();
-          return bot.sendMessage(chatId, [
+          return sendMessage(chatId, [
             `Messages with reaction updates in this group: ${total}`,
             ...recent.map(r => `Message ${r.messageId}: ${r.totalReactions ?? 'individual update'}`)
           ].join('\n'));
         }
         case 'group_info': {
-          const member = await bot.getChatMember(chatId, me.id);
-          return bot.sendMessage(chatId, [
+          const member = await bot.getChatMember({ chat_id: chatId, user_id: me.id });
+          return sendMessage(chatId, [
             `Group: ${chat.title} (${chat.type})`,
             `Bot status: ${member.status}`,
             `Can delete messages: ${member.can_delete_messages ? 'yes' : 'no'}`
@@ -141,8 +145,11 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
       }
     }
 
+    const reply = (text, options) => sendMessage(chatId, text, {
+      reply_parameters: { message_id: msg.message_id }, ...options
+    });
     const comeback = replyToBot(msg, me.id);
-    if (comeback) return bot.sendMessage(chatId, comeback, { reply_to_message_id: msg.message_id });
+    if (comeback) return reply(comeback);
 
     const username = msg.from.username ? '@' + msg.from.username
       : [msg.from.first_name, msg.from.last_name].filter(Boolean).join(' ');
@@ -160,16 +167,16 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
       if (!inserted) return;
       textStreaks.delete(chatId);
       if (original) {
-        await bot.sendMessage(chatId, duplicateMessage(chat, original, kind), {
-          parse_mode: 'HTML', reply_to_message_id: msg.message_id, disable_web_page_preview: true
+        await reply(duplicateMessage(chat, original, kind), {
+          parse_mode: 'HTML', link_preview_options: { is_disabled: true }
         });
       }
     } else if (msg.text && !msg.text.startsWith('/')) {
       if (!await store.record({ ...event, kind: 'text' })) return;
       const count = (textStreaks.get(chatId) || 0) + 1;
       textStreaks.set(chatId, count % 50);
-      if (count === 50) await bot.sendMessage(chatId, 'Что-то вы раскудахтались, где мемасы, петушки?');
-      await replyToText(bot, msg);
+      if (count === 50) await sendMessage(chatId, 'Что-то вы раскудахтались, где мемасы, петушки?');
+      await replyToText(reply, msg);
     }
   }
 
@@ -179,6 +186,12 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
   }
 
   return { message, reaction, postWeeklyStats };
+}
+
+async function dispatch(handlers, { message, message_reaction, message_reaction_count }) {
+  if (message) return handlers.message(message);
+  const reaction = message_reaction || message_reaction_count;
+  if (reaction) return handlers.reaction(reaction);
 }
 
 function createApp(handlers, secret) {
@@ -193,11 +206,7 @@ function createApp(handlers, secret) {
       next();
     }, express.json(), async (req, res) => {
       try {
-        const { message, message_reaction, message_reaction_count } = req.body;
-        if (message) await handlers.message(message);
-        else if (message_reaction || message_reaction_count) {
-          await handlers.reaction(message_reaction || message_reaction_count);
-        }
+        await dispatch(handlers, req.body);
         res.sendStatus(200);
       } catch (error) {
         logError('Update failed', error);
@@ -207,6 +216,23 @@ function createApp(handlers, secret) {
     });
   }
   return app;
+}
+
+async function registerWebhook(bot, url, token) {
+  const secret = crypto.createHmac('sha256', token).update('telegram-webhook-v1').digest('hex');
+  await bot.setWebhook({
+    url: url.replace(/\/$/, '') + '/webhook',
+    allowed_updates: allowedUpdates,
+    secret_token: secret
+  });
+  return secret;
+}
+
+async function poll(bot, handlers) {
+  const updates = longPoll(bot, { allowedUpdates, onError: error => logError('Polling failed', error) });
+  for await (const update of updates) {
+    await dispatch(handlers, update).catch(error => logError('Update failed', error));
+  }
 }
 
 async function start() {
@@ -220,22 +246,14 @@ async function start() {
   await client.connect();
   const db = client.db('duplicate_detector');
   await ensureSchema(db);
-  const bot = new TelegramBot(token, {
-    polling: useWebhook ? false : { autoStart: false, params: { allowed_updates: allowedUpdates } }
-  });
+  const bot = new Api(token, { timeoutMs: 30000 });
   const handlers = createHandlers({ bot, db, me: await bot.getMe() });
-  const secret = useWebhook && crypto.createHmac('sha256', token).update('telegram-webhook-v1').digest('hex');
-  if (useWebhook) {
-    await bot.setWebHook(url.replace(/\/$/, '') + '/webhook', {
-      allowed_updates: allowedUpdates, secret_token: secret
+  const secret = useWebhook && await registerWebhook(bot, url, token);
+  if (!useWebhook) {
+    poll(bot, handlers).catch(error => {
+      logError('Polling stopped', error);
+      process.exit(1);
     });
-  } else {
-    for (const type of ['message', 'message_reaction', 'message_reaction_count']) {
-      const handle = type === 'message' ? handlers.message : handlers.reaction;
-      bot.on(type, update => handle(update).catch(error => logError('Update failed', error)));
-    }
-    bot.on('polling_error', error => logError('Polling failed', error));
-    bot.startPolling().catch(error => logError('Polling failed', error));
   }
 
   cron.schedule('0 12 * * 0', () => {
@@ -253,4 +271,4 @@ if (require.main === module) start().catch(error => {
   process.exit(1);
 });
 
-module.exports = { createApp, createHandlers, formatStats, hashMedia };
+module.exports = { createApp, createHandlers, formatStats, hashMedia, registerWebhook };

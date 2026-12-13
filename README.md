@@ -4,7 +4,7 @@ Telegram group and supergroup bot for spotting reposts, keeping group statistics
 
 ## Running
 
-Use Node.js 20+ and MongoDB 7. Run `npm ci`, set the variables in `.env.example` and run `npm start`. Use a separate bot token for local polling. Production registers `WEBHOOK_URL/webhook` with a secret derived from the bot token. The public health check is `GET /health`.
+Use Node.js 20.19+ and MongoDB 7. Run `npm ci`, set the variables in `.env.example` and run `npm start`. Use a separate bot token for local polling. Production registers `WEBHOOK_URL/webhook` with a secret derived from the bot token. The public health check is `GET /health`.
 
 - `/stats` reports the last seven days in the current group. The scheduler uses the same query on Sundays at 12:00 UTC for groups with media history and the optional configured group.
 - `/debug_reactions` is for group admins. Individual reaction changes cannot establish the total for a message.
