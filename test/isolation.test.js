@@ -40,8 +40,10 @@ test('private commands, messages and reactions cannot read or write group data',
   await send(chat, 2, '/debug_reactions');
   await send(chat, 3, 'hello');
   await send(a, 4, '/stats@OtherBot');
+  await send(chat, 5, '/awards');
+  await send(a, 6, '/awards@OtherBot');
   await reaction({ chat, message_id: 1, reactions: [] });
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
   assert.ok(sent.every(m => m.text.includes('inside the group')));
 });
 
@@ -237,4 +239,62 @@ integration('Telegram client serializes a scoped webhook, replies and reports us
   assert.equal(calls[2].chat_id, String(b.id));
   assert.match(calls[2].text, /No posts/);
   assert.doesNotMatch(calls[2].text, /shared/);
+});
+
+integration('archaeology joins only local media and freezes the age when reposted', async db => {
+  await ensureSchema(db);
+  const day = 86400000;
+  const now = new Date();
+  const post = (chat, messageId, username, daysAgo, originalMessageId) => ({
+    chatId: chat.id, messageId, username, userId: messageId,
+    kind: originalMessageId ? 'duplicate' : 'photo', originalMessageId,
+    timestamp: new Date(now - daysAgo * day)
+  });
+  await db.collection('chatMessages').insertMany([
+    post(a, 1, 'aOriginal', 429),
+    post(a, 2, 'aExplorer', 2, 1),
+    post(a, 3, 'aPreviousWeek', 8, 1),
+    post(a, 4, 'aOther', 800),
+    post(b, 1, 'bOriginal', 6),
+    post(b, 2, 'bExplorer', 2, 1),
+    post(b, 5, 'bMissingOriginal', 1, 4)
+  ]);
+  const [explorer] = await forChat(db, a.id).weeklyStats(now);
+  assert.equal(explorer.oldestRepostMs, 427 * day);
+  const { send, sent, postWeeklyStats } = setup(db);
+  await send(a, 6, '/awards@testbot');
+  await send(a, 7, '/stats');
+  await send(b, 6, '/awards');
+  await postWeeklyStats();
+  assert.equal(sent.length, 5);
+  assert.doesNotMatch(sent[0].text, /Top Contributors/);
+  for (const { id, text } of sent) {
+    if (id === a.id) {
+      assert.match(text, /Археолог недели — aExplorer · мему 427 дней/);
+      assert.doesNotMatch(text, /aPreviousWeek|aOriginal|bExplorer|bOriginal|bMissing/);
+    } else {
+      assert.match(text, /Баянист недели — bExplorer, bMissingOriginal/);
+      assert.doesNotMatch(text, /Археолог|aExplorer|aOther/);
+    }
+  }
+});
+
+integration('rediscovering an old meme earns a single award even after delivery retries', async db => {
+  await ensureSchema(db);
+  const { send, sent } = setup(db);
+  await send(a, 1, '/awards');
+  assert.match(sent.pop().text, /Ждём первый мем/);
+  await forChat(db, a.id).record({
+    messageId: 7, userId: 2, username: 'First', kind: 'photo', hash: 'original'
+  }, new Date(Date.now() - 427 * 86400000));
+  const media = { photo: [{ file_id: 'original' }] };
+  await send(a, 8, media);
+  await send(a, 8, media);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /427 дней.*Хорошо сохранился/);
+  assert.match(sent[0].text, /First[\s\S]*t.me\/c\/1234567890\/7/);
+  await send(a, 9, '/awards');
+  assert.match(sent[1].text, /Баянист недели — @shared · 1 баян/);
+  assert.match(sent[1].text, /Археолог недели — @shared · мему 427 дней/);
+  assert.doesNotMatch(sent[1].text, /Мемный дилер|First/);
 });

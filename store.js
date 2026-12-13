@@ -105,8 +105,8 @@ function forChat(db, chatId) {
     return best;
   }
 
-  async function record({ messageId, userId, username, kind, hash, originalMessageId }) {
-    const event = { userId, username, kind, timestamp: new Date() };
+  async function record({ messageId, userId, username, kind, hash, originalMessageId }, timestamp = new Date()) {
+    const event = { userId, username, kind, timestamp };
     if (hash) event.hash = hash;
     if (originalMessageId) event.originalMessageId = originalMessageId;
     const result = await messages.updateOne(
@@ -116,11 +116,36 @@ function forChat(db, chatId) {
   }
 
   async function weeklyStats(now = new Date()) {
-    return messages.aggregate([
-      { $match: { chatId, timestamp: { $gte: new Date(now - WEEK), $lte: now } } },
+    const week = { chatId, timestamp: { $gte: new Date(now - WEEK), $lte: now } };
+    const users = await messages.aggregate([
+      { $match: week },
       ...userTotals(),
       { $sort: { totalMessages: -1, userId: 1 } }
     ]).toArray();
+    if (!users.some(user => user.duplicatesPosted)) return users;
+
+    // Only the repost must be this week. Message IDs repeat across chats, so
+    // scope the original independently and measure age at the time of repost.
+    const ages = await messages.aggregate([
+      { $match: { ...week, kind: 'duplicate' } },
+      { $lookup: {
+        from: 'chatMessages',
+        localField: 'originalMessageId',
+        foreignField: 'messageId',
+        pipeline: [
+          { $match: { chatId, kind: { $in: MEDIA } } },
+          { $project: { _id: 0, timestamp: 1 } }
+        ],
+        as: 'original'
+      } },
+      { $unwind: '$original' },
+      { $group: {
+        _id: '$userId',
+        oldestRepostMs: { $max: { $subtract: ['$timestamp', '$original.timestamp'] } }
+      } }
+    ]).toArray();
+    const oldest = new Map(ages.map(age => [age._id, age.oldestRepostMs]));
+    return users.map(user => ({ ...user, oldestRepostMs: oldest.get(user.userId) || 0 }));
   }
 
   async function updateReaction(messageId, counts) {

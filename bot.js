@@ -7,12 +7,14 @@ const express = require('express');
 const fetch = require('node-fetch');
 const imageHash = promisify(require('image-hash').imageHash);
 const { ensureSchema, forChat, isGroup, isChatId, reportDestinations } = require('./store');
+const { formatStats, formatAwards, duplicateMessage } = require('./messages');
 const { replyToBot, replyToText } = require('./jokes');
 
 const allowedUpdates = ['message', 'message_reaction', 'message_reaction_count'];
 const help = [
   'Duplicate Detector Bot',
   '/stats – This group’s last seven days',
+  '/awards – This week’s meme awards in this group',
   '/group_info – Group and bot permissions',
   '/debug_reactions – Recent reaction activity in this group (admins)',
   '/help – Show this message'
@@ -21,32 +23,6 @@ const help = [
 function logError(action, error) {
   // Telegram errors can include the token, chat data and the request body.
   console.error(action, error.name, error.code || '', error.response?.statusCode || '');
-}
-
-function escapeHtml(text) {
-  return String(text || 'Anonymous').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function formatStats(users) {
-  const contributors = users.filter(u => u.totalMessages > 0).slice(0, 5);
-  const offenders = users.filter(u => u.duplicatesPosted > 0)
-    .sort((a, b) => b.duplicatesPosted - a.duplicatesPosted).slice(0, 3);
-  const sum = key => users.reduce((total, u) => total + u[key], 0);
-  const label = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  return [
-    '📊 <b>Weekly Channel Statistics</b> 📊', '',
-    '<b>Top Contributors:</b>',
-    ...contributors.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.totalMessages, 'message')}`),
-    ...(contributors.length ? [] : ['No posts this week.']),
-    '', '<b>Media Breakdown:</b>',
-    `📷 Photos: ${sum('photoCount')}`,
-    `🎬 Videos: ${sum('videoCount')}`,
-    `📎 Image documents: ${sum('documentCount')}`,
-    `💬 Text Messages: ${sum('textCount')}`,
-    '', '<b>Duplicate Offenders:</b>',
-    ...offenders.map((u, i) => `${i + 1}. ${escapeHtml(u.username)}: ${label(u.duplicatesPosted, 'duplicate')}`),
-    ...(offenders.length ? [] : ['No duplicates posted this week! 🎉'])
-  ].join('\n');
 }
 
 async function hashMedia(buffer, kind) {
@@ -70,24 +46,14 @@ async function downloadHash(bot, fileId, kind) {
   return hashMedia(await response.buffer(), kind);
 }
 
-function duplicateMessage(chat, original, kind) {
-  const date = original.timestamp.toISOString().slice(0, 10).split('-').reverse().join('.');
-  const poster = escapeHtml(original.username);
-  let text = `⚠️ <b>Duplicate Content Detected</b> ⚠️\n\nThis ${kind} has already been posted by ${poster} on ${date}.`;
-  const internalId = /^-100(\d+)$/.exec(String(chat.id))?.[1];
-  if (chat.type === 'supergroup' && internalId) {
-    text += `\n\n📎 <a href="https://t.me/c/${internalId}/${original.messageId}">View original message</a>`;
-  }
-  return text;
-}
-
 function createHandlers({ bot, db, me, getHash = downloadHash }) {
   const textStreaks = new Map();
   const sendMessage = (chat_id, text, options) => bot.sendMessage({ chat_id, text, ...options });
 
-  async function sendStats(chatId) {
+  async function sendStats(chatId, render = formatStats) {
     const users = await forChat(db, chatId).weeklyStats();
-    await sendMessage(chatId, formatStats(users), { parse_mode: 'HTML' });
+    const report = render(users);
+    await sendMessage(chatId, report || '🏆 Кубки начищены. Ждём первый мем недели!', { parse_mode: 'HTML' });
   }
 
   async function postWeeklyStats(configuredGroup) {
@@ -123,6 +89,8 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
       switch (command[1]) {
         case 'stats':
           return sendStats(chatId);
+        case 'awards':
+          return sendStats(chatId, formatAwards);
         case 'debug_reactions': {
           const member = await bot.getChatMember({ chat_id: chatId, user_id: userId });
           if (!['creator', 'administrator'].includes(member.status)) return;
@@ -160,14 +128,15 @@ function createHandlers({ bot, db, me, getHash = downloadHash }) {
     if (file) {
       const kind = photo ? 'photo' : msg.video ? 'video' : 'document';
       const hash = await getHash(bot, file.file_id, kind);
-      const original = await store.findSimilarMedia(hash, kind, userId);
+      const now = new Date();
+      const original = await store.findSimilarMedia(hash, kind, userId, now);
       const inserted = await store.record(original
         ? { ...event, kind: 'duplicate', originalMessageId: original.messageId }
-        : { ...event, kind, hash });
+        : { ...event, kind, hash }, now);
       if (!inserted) return;
       textStreaks.delete(chatId);
       if (original) {
-        await reply(duplicateMessage(chat, original, kind), {
+        await reply(duplicateMessage(chat, original, now, msg.message_id), {
           parse_mode: 'HTML', link_preview_options: { is_disabled: true }
         });
       }
