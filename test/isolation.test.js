@@ -1,0 +1,213 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const { once } = require('node:events');
+const { MongoClient } = require('mongodb');
+const { createHandlers, createApp, hashMedia } = require('../bot');
+const { forChat, ensureSchema } = require('../store');
+const { migrate } = require('../migrate');
+
+const a = { id: -1001234567890, type: 'supergroup' };
+const b = { id: -1009876543210, type: 'supergroup' };
+const shared = { id: 4000001234, username: 'shared' };
+
+function setup(db) {
+  const sent = [];
+  const bot = {
+    sendMessage: async (id, text) => sent.push({ id, text }),
+    getChatMember: async (id, user) => ({ status: user === shared.id ? 'administrator' : 'member' }),
+    getChat: async id => ({ id, type: 'supergroup' })
+  };
+  const handlers = createHandlers({
+    db, bot, me: { id: 1, username: 'testbot' }, getHash: async (_, fileId) => fileId
+  });
+  const send = (chat, message_id, body, from = shared) =>
+    handlers.message({ chat, from, message_id, ...(typeof body === 'string' ? { text: body } : body) });
+  return { ...handlers, sent, send };
+}
+
+test('invalid chat scopes fail before touching MongoDB', () => {
+  for (const id of [null, undefined, 0, 100, '123', String(a.id), -1.5, -Infinity, { $ne: null }]) {
+    assert.throws(() => forChat(null, id), /numeric group/);
+  }
+});
+
+test('private commands, messages and reactions cannot read or write group data', async () => {
+  const { send, reaction, sent } = setup(null);
+  const chat = { id: shared.id, type: 'private' };
+  await send(chat, 1, '/stats');
+  await send(chat, 2, '/debug_reactions');
+  await send(chat, 3, 'hello');
+  await send(a, 4, '/stats@OtherBot');
+  await reaction({ chat, message_id: 1, reactions: [] });
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every(m => m.text.includes('inside the group')));
+});
+
+test('reports, reaction queries and media searches always carry the same chat ID', async () => {
+  const queries = [];
+  const collection = {
+    aggregate: ([{ $match }]) => { queries.push($match); return { toArray: () => [] }; },
+    findOne: query => queries.push(query),
+    countDocuments: query => queries.push(query),
+    find: query => {
+      queries.push(query);
+      return { sort() { return this; }, limit() { return this; }, toArray: () => [], async *[Symbol.asyncIterator]() {} };
+    }
+  };
+  const store = forChat({ collection: () => collection }, a.id);
+  await store.weeklyStats();
+  await store.findSimilarMedia('image', 'photo', 123);
+  await store.findSimilarMedia('video', 'video', 123);
+  await store.reactionSummary();
+  assert.equal(queries.length, 5);
+  assert.ok(queries.every(q => q.chatId === a.id));
+});
+
+test('video and unsupported image hashes are deterministic', async () => {
+  const file = Buffer.from('test data');
+  assert.equal(await hashMedia(file, 'video'), await hashMedia(file, 'document'));
+});
+
+test('webhook rejects missing and invalid secrets before dispatching updates', async t => {
+  const updates = [];
+  const server = createApp({ message: msg => updates.push(msg) }, 's3cret').listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const post = secret => fetch(url + '/webhook', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': secret },
+    body: JSON.stringify({ message: { chat: a } })
+  });
+  assert.equal((await post('')).status, 403);
+  assert.equal((await post('badkey')).status, 403);
+  assert.equal((await post('s3cret')).status, 200);
+  assert.deepEqual(updates, [{ chat: a }]);
+  assert.equal((await fetch(url + '/webhook-info')).status, 404);
+});
+
+function integration(title, run) {
+  test(title, { skip: !process.env.TEST_MONGO_URI && 'Set TEST_MONGO_URI for MongoDB tests' }, async t => {
+    const client = new MongoClient(process.env.TEST_MONGO_URI, { serverSelectionTimeoutMS: 3000 });
+    const db = client.db('bot_test_' + randomUUID().replaceAll('-', ''));
+    t.after(async () => {
+      try { await db.dropDatabase(); } finally { await client.close(); }
+    });
+    await run(db);
+  });
+}
+
+integration('migration is repeatable, rebuilds scoped totals, preserves originals and catches late events', async db => {
+  const timestamp = new Date();
+  const base = { userId: shared.id, username: 'A', chatId: a.id, timestamp };
+  await db.collection('media').insertOne({ ...base, originalMessageId: 1, hash: 'aa', mediaType: 'photo' });
+  await db.collection('textMessages').insertMany([
+    { ...base, messageId: 2 },
+    { ...base, messageId: 2, timestamp: new Date(+timestamp + 1000) },
+    { ...base, chatId: b.id, messageId: 1, username: 'B' }
+  ]);
+  await db.collection('messageReactions').insertOne({
+    chatId: String(a.id), messageId: '1', lastUpdated: timestamp, totalReactions: 1, reactions: [{ emoji: '👍' }]
+  });
+  await db.collection('userStats').insertOne({ userId: shared.id, totalMessages: 500 });
+  for (const name of ['duplicates', 'duplicateTracking']) {
+    await db.collection(name).insertOne({ userId: shared.id, timestamp });
+  }
+  const check = await migrate(db);
+  assert.deepEqual(check.textMessages, { rows: 3, events: 2 });
+  assert.equal(await db.collection('chatMessages').countDocuments(), 0);
+  await migrate(db, 'apply');
+  await migrate(db, 'apply');
+  assert.equal(await db.collection('chatMessages').countDocuments(), 3);
+  const [user] = await forChat(db, a.id).weeklyStats();
+  assert.equal(user.totalMessages, 2);
+  assert.equal(user.photoCount, 1);
+  assert.equal(user.duplicatesPosted, 0);
+  assert.equal((await forChat(db, b.id).weeklyStats())[0].username, 'B');
+  assert.equal((await forChat(db, a.id).reactionSummary()).recent[0].totalReactions, undefined);
+  await db.collection('textMessages').insertOne({ ...base, messageId: 3 });
+  await db.collection('messageReactions').updateOne({}, { $set: {
+    lastUpdated: new Date(+timestamp + 2000), totalReactions: 5, reactions: [{ total_count: 5 }]
+  } });
+  await migrate(db, 'archive');
+  assert.deepEqual(await migrate(db, 'archive'), {});
+  assert.equal((await forChat(db, a.id).reactionSummary()).recent[0].totalReactions, 5);
+  assert.equal(await db.collection('legacy_textMessages').countDocuments(), 4);
+  assert.equal(await db.collection('legacy_duplicates').countDocuments(), 1);
+  assert.equal(await db.collection('legacy_duplicateTracking').countDocuments(), 1);
+  assert.equal(await db.collection('legacy_userStats').countDocuments(), 1);
+  assert.equal(await db.collection('chatUserStats').countDocuments({ userId: shared.id }), 2);
+  assert.equal((await db.collection('chatUserStats').findOne({ chatId: a.id })).totalMessages, 3);
+});
+
+integration('missing chat IDs and conflicting histories cannot silently enter the archive', async db => {
+  await ensureSchema(db);
+  const row = { userId: shared.id, username: 'someone', timestamp: new Date(), messageId: 42 };
+  await assert.rejects(db.collection('chatMessages').insertOne({ ...row, kind: 'text' }), { code: 121 });
+  await db.collection('textMessages').insertMany([
+    { ...row, chatId: a.id }, { ...row, chatId: a.id, userId: 42 }
+  ]);
+  await assert.rejects(migrate(db, 'archive'), /mismatches/);
+  assert.equal(await db.collection('textMessages').countDocuments(), 2);
+});
+
+integration('manual and scheduled reports stay local for shared senders and message IDs', async db => {
+  await ensureSchema(db);
+  const { sent, send, postWeeklyStats } = setup(db);
+  await send(a, 1, { photo: [{ file_id: 'photo' }] }, { id: 2, first_name: '<A & Co>' });
+  await send(b, 1, { photo: [{ file_id: 'photo' }] }, { id: 3, username: 'B_only' });
+  await Promise.all([send(a, 2, 'hello'), send(a, 2, 'hello'), send(b, 2, 'hi')]);
+  await send(b, 3, { photo: [{ file_id: 'photo' }] });
+  await send(b, 3, { photo: [{ file_id: 'photo' }] });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].id, b.id);
+  assert.match(sent[0].text, /@B_only.*\n\n.*t.me\/c\/9876543210\/1/);
+  await db.collection('chatMessages').insertOne({
+    chatId: a.id, messageId: 4, userId: 4, username: 'too_old', kind: 'text', timestamp: new Date(0)
+  });
+  sent.length = 0;
+  await send(a, 5, '/stats@testbot');
+  await send(b, 5, '/stats');
+  await postWeeklyStats(a.id);
+  assert.equal(sent.length, 4);
+  for (const { id, text } of sent) {
+    assert.match(text, /Text Messages: 1/);
+    assert.doesNotMatch(text, /too_old/);
+    if (id === a.id) {
+      assert.match(text, /&lt;A &amp; Co&gt;/);
+      assert.doesNotMatch(text, /B_only|1 duplicates/);
+    } else {
+      assert.equal(id, b.id);
+      assert.match(text, /@B_only/);
+      assert.match(text, /@shared: 1 duplicates/);
+      assert.doesNotMatch(text, /&lt;A/);
+    }
+  }
+});
+
+integration('exact video and near image matches respect chat boundaries and the five-minute rule', async db => {
+  await ensureSchema(db);
+  const first = forChat(db, a.id);
+  const second = forChat(db, b.id);
+  await first.record({ messageId: 1, userId: 1, username: 'A', kind: 'document', hash: 'abcdefg' });
+  await first.record({ messageId: 2, userId: 1, username: 'A', kind: 'video', hash: 'video' });
+  assert.equal(await second.findSimilarMedia('abcdefh', 'photo', 2), null);
+  assert.equal(await second.findSimilarMedia('video', 'video', 2), null);
+  assert.equal(await first.findSimilarMedia('abcdefh', 'photo', 1), null);
+  assert.equal((await first.findSimilarMedia('abcdefh', 'photo', 2)).messageId, 1);
+  assert.equal(await first.findSimilarMedia('video', 'video', 1), null);
+  const later = new Date(Date.now() + 301000);
+  assert.equal((await first.findSimilarMedia('video', 'video', 1, later)).messageId, 2);
+});
+
+integration('reaction diagnostics are restricted to admins and current-chat updates', async db => {
+  await ensureSchema(db);
+  const { reaction, send, sent } = setup(db);
+  await reaction({ chat: a, message_id: 5, reactions: [{ total_count: 7 }] });
+  await reaction({ chat: b, message_id: 5, reactions: [{ total_count: 4 }] });
+  await reaction({ chat: b, message_id: 6, new_reaction: [] });
+  await send(a, 1, '/debug_reactions', { id: 2 });
+  assert.equal(sent.length, 0);
+  await send(a, 2, '/debug_reactions');
+  assert.match(sent[0].text, /group: 1\nMessage 5: 7$/);
+});
